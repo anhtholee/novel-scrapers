@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
 from novel_scrapers.base import BaseScraper
 from novel_scrapers.cleaner import ContentCleaner
@@ -14,7 +16,21 @@ from novel_scrapers.models import ChapterRecord, ChapterRef, NovelRecord
 from novel_scrapers.registry import PluginRegistry
 from novel_scrapers.storage import NovelStore, parse_chapter_range
 
+logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[int, int, str], None]
+
+_MAX_COVER_BYTES = 5 * 1024 * 1024  # 5 MB
+
+
+def _is_supported_image(data: bytes) -> bool:
+    if not data or len(data) > _MAX_COVER_BYTES:
+        return False
+    return (
+        data.startswith(b"\xff\xd8\xff")
+        or data.startswith(b"\x89PNG\r\n\x1a\n")
+        or data.startswith((b"GIF87a", b"GIF89a"))
+        or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+    )
 
 
 @dataclass(slots=True)
@@ -40,13 +56,12 @@ class ScraperEngine:
         self.registry = registry
         self.store = store
 
-    def _build_fetcher(
+    def _resolve_pacing(
         self,
         scraper: BaseScraper,
-        *,
         concurrency: int | None = None,
         delay: float | None = None,
-    ) -> Fetcher:
+    ) -> tuple[int, float]:
         eff_concurrency = (
             concurrency
             if concurrency is not None
@@ -65,6 +80,16 @@ class ScraperEngine:
                 else scraper.rate_limit_delay
             )
         )
+        return max(1, eff_concurrency), max(0.0, eff_delay)
+
+    def _build_fetcher(
+        self,
+        scraper: BaseScraper,
+        *,
+        concurrency: int | None = None,
+        delay: float | None = None,
+    ) -> Fetcher:
+        eff_concurrency, eff_delay = self._resolve_pacing(scraper, concurrency, delay)
         if scraper.requires_browser:
             return BrowserFetcher(concurrency=eff_concurrency, rate_limit_delay=eff_delay)
         return HttpFetcher(
@@ -86,16 +111,8 @@ class ScraperEngine:
     ) -> tuple[NovelRecord, ScrapeStats]:
         """Scrape novel metadata, cover, and missing/selected chapters into cache."""
         scraper = self.registry.resolve(url, site_override=site)
-        eff_concurrency = (
-            concurrency
-            if concurrency is not None
-            else (
-                self.config.default_concurrency
-                if self.config.default_concurrency is not None
-                else scraper.concurrency
-            )
-        )
-        fetcher = self._build_fetcher(scraper, concurrency=eff_concurrency, delay=delay)
+        eff_concurrency, eff_delay = self._resolve_pacing(scraper, concurrency, delay)
+        fetcher = self._build_fetcher(scraper, concurrency=eff_concurrency, delay=eff_delay)
 
         async with fetcher:
             novel_info = await scraper.fetch_novel(url, fetcher)
@@ -108,13 +125,29 @@ class ScraperEngine:
                 force or existing is None or existing.cover_bytes is None
             )
             if need_cover and novel_info.cover_url:
+                source_host = (urlparse(novel_info.source_url).hostname or "").lower()
+                cover_host = (urlparse(novel_info.cover_url).hostname or "").lower()
+                same_origin = bool(source_host and cover_host == source_host)
+                cover_headers = (
+                    dict(scraper.extra_headers)
+                    if same_origin and scraper.extra_headers
+                    else None
+                )
                 try:
-                    cover_bytes, cover_mime = await fetcher.get_bytes(
+                    raw_cover, raw_mime = await fetcher.get_bytes(
                         novel_info.cover_url,
-                        headers=scraper.extra_headers or None,
+                        headers=cover_headers,
                     )
-                except Exception:
-                    cover_bytes, cover_mime = None, None
+                    if _is_supported_image(raw_cover):
+                        cover_bytes, cover_mime = raw_cover, raw_mime
+                    else:
+                        logger.warning(
+                            "Ignoring unsupported or oversized cover from %s (%d bytes)",
+                            novel_info.cover_url,
+                            len(raw_cover),
+                        )
+                except Exception as exc:
+                    logger.warning("Failed to download cover %s: %s", novel_info.cover_url, exc)
 
             record = self.store.upsert_novel_index(
                 novel_info,
@@ -128,12 +161,13 @@ class ScraperEngine:
                 record=record,
                 chapters_spec=chapters_spec,
                 force=force,
-                worker_count=max(1, eff_concurrency),
+                worker_count=eff_concurrency,
                 progress_callback=progress_callback,
             )
 
         updated = self.store.get_novel(novel_key)
-        assert updated is not None
+        if updated is None:
+            raise RuntimeError(f"Failed to reload scraped novel '{novel_key}' from cache.")
         return updated, stats
 
     async def update(
@@ -250,6 +284,7 @@ class ScraperEngine:
                         if progress_callback:
                             progress_callback(done_count, stats.total_selected, final_title)
                 except Exception as exc:
+                    logger.debug("Chapter #%d (%s) failed: %s", ch.index, ch.url, exc)
                     async with lock:
                         stats.failed.append((ch.index, ch.title, str(exc)))
                         done_count += 1

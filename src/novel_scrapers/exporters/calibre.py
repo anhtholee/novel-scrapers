@@ -62,15 +62,17 @@ class CalibreExporter(BaseExporter):
     def convert_from_epub(self, epub_path: Path, output_path: Path) -> ExportResult:
         """Run ebook-convert on an existing EPUB file to produce output_path."""
         exe = self._require_calibre()
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+        src_epub = epub_path.resolve()
+        dst_out = output_path.resolve()
+        dst_out.parent.mkdir(parents=True, exist_ok=True)
 
         if self.format_name == "prc":
             # Calibre expects .mobi extension when producing Mobipocket PRC ('old' mobi).
             with tempfile.TemporaryDirectory(prefix="novel_scrapers_prc_") as tmp_dir:
-                temp_mobi = Path(tmp_dir) / "output.mobi"
+                temp_mobi = (Path(tmp_dir) / "output.mobi").resolve()
                 cmd = [
                     str(exe),
-                    str(epub_path),
+                    str(src_epub),
                     str(temp_mobi),
                     "--mobi-file-type",
                     "old",
@@ -79,12 +81,12 @@ class CalibreExporter(BaseExporter):
                     "0",
                 ]
                 self._run_convert(cmd)
-                shutil.move(str(temp_mobi), str(output_path))
+                shutil.move(str(temp_mobi), str(dst_out))
         elif self.format_name == "mobi":
             cmd = [
                 str(exe),
-                str(epub_path),
-                str(output_path),
+                str(src_epub),
+                str(dst_out),
                 "--mobi-file-type",
                 "both",
                 "--mobi-toc-at-start",
@@ -95,8 +97,8 @@ class CalibreExporter(BaseExporter):
         elif self.format_name == "pdf":
             cmd = [
                 str(exe),
-                str(epub_path),
-                str(output_path),
+                str(src_epub),
+                str(dst_out),
                 "--paper-size",
                 "a5",
                 "--pdf-page-margin-left",
@@ -117,16 +119,24 @@ class CalibreExporter(BaseExporter):
                 )
             self._run_convert(cmd)
         else:
-            cmd = [str(exe), str(epub_path), str(output_path), "--max-toc-links", "0"]
+            cmd = [str(exe), str(src_epub), str(dst_out), "--max-toc-links", "0"]
             self._run_convert(cmd)
 
         return ExportResult(format=self.format_name, path=output_path, backend="calibre")
 
     @staticmethod
-    def _run_convert(cmd: list[str]) -> None:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
-        )
+    def _run_convert(cmd: list[str], timeout_sec: int = 300) -> None:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"ebook-convert timed out after {timeout_sec}s") from exc
         if proc.returncode != 0:
             err = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
             raise RuntimeError(f"ebook-convert failed: {err}")

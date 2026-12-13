@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
+from collections.abc import Callable, Coroutine
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich.console import Console
@@ -12,7 +15,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 from rich.table import Table
 
 from novel_scrapers.config import AppConfig, ensure_default_config, load_config
-from novel_scrapers.engine import ScraperEngine, ScrapeStats
+from novel_scrapers.engine import ProgressCallback, ScraperEngine, ScrapeStats
 from novel_scrapers.exporters import ExporterUnavailableError, export_novel
 from novel_scrapers.exporters.calibre import find_calibre
 from novel_scrapers.models import NovelRecord
@@ -30,8 +33,6 @@ def _configure_stdio() -> None:
                 pass
 
 
-_configure_stdio()
-
 app = typer.Typer(
     name="novel-scraper",
     help="Scrape web novels via site plugins and export to EPUB, PRC, or PDF.",
@@ -39,6 +40,23 @@ app = typer.Typer(
 )
 console = Console()
 err_console = Console(stderr=True)
+
+
+@app.callback()
+def main(
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Enable debug logging for HTTP, cover downloads, and plugin loading.",
+    ),
+) -> None:
+    """Configure console UTF-8 output and logging level."""
+    _configure_stdio()
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.WARNING,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
 
 
 def _parse_formats(raw_formats: list[str] | None, config: AppConfig) -> list[str]:
@@ -53,7 +71,7 @@ def _parse_formats(raw_formats: list[str] | None, config: AppConfig) -> list[str
     return parsed or list(config.default_formats)
 
 
-def _build_services(
+def _build_scrape_services(
     config_file: Path | None = None,
 ) -> tuple[AppConfig, PluginRegistry, NovelStore, ScraperEngine]:
     config = load_config(config_file)
@@ -101,6 +119,47 @@ def _run_export(
         console.print(
             f"[bold cyan]Exported {res.format.upper()} ({res.backend}):[/bold cyan] {res.path}"
         )
+
+
+def _run_scrape_and_export(
+    *,
+    initial_status: str,
+    coro_factory: Callable[
+        [ProgressCallback], Coroutine[Any, Any, tuple[NovelRecord, ScrapeStats]]
+    ],
+    formats: list[str],
+    output: Path | None,
+    config: AppConfig,
+    chapters: str | None,
+    no_export: bool,
+) -> None:
+    try:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            console=console,
+        ) as progress:
+            task_id = progress.add_task(initial_status, total=None)
+
+            def on_progress(done: int, total: int, label: str) -> None:
+                progress.update(task_id, total=total, completed=done, description=label[:45])
+
+            record, stats = asyncio.run(coro_factory(on_progress))
+    except (LookupError, PluginNotFoundError, ValueError, RuntimeError) as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    _report_scrape_summary(record, stats)
+
+    if not no_export:
+        target_output = output or config.default_output_dir or Path(".")
+        try:
+            _run_export(record, formats, target_output, config, chapters)
+        except (ExporterUnavailableError, ValueError, RuntimeError) as exc:
+            err_console.print(f"[bold red]Export error:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -159,46 +218,25 @@ def scrape(
     ),
 ) -> None:
     """Scrape a novel from a supported URL and export it for e-readers."""
-    config, _, _, engine = _build_services(config_file)
+    config, _, _, engine = _build_scrape_services(config_file)
     formats = _parse_formats(format, config)
-
-    try:
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            MofNCompleteColumn(),
-            console=console,
-        ) as progress:
-            task_id = progress.add_task("Fetching novel metadata...", total=None)
-
-            def on_progress(done: int, total: int, label: str) -> None:
-                progress.update(task_id, total=total, completed=done, description=label[:45])
-
-            record, stats = asyncio.run(
-                engine.scrape(
-                    url,
-                    site=site,
-                    chapters_spec=chapters,
-                    force=force,
-                    concurrency=concurrency,
-                    delay=delay,
-                    progress_callback=on_progress,
-                )
-            )
-    except (PluginNotFoundError, ValueError, RuntimeError) as exc:
-        err_console.print(f"[bold red]Error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
-
-    _report_scrape_summary(record, stats)
-
-    if not no_export:
-        target_output = output or config.default_output_dir or Path(".")
-        try:
-            _run_export(record, formats, target_output, config, chapters)
-        except (ExporterUnavailableError, ValueError, RuntimeError) as exc:
-            err_console.print(f"[bold red]Export error:[/bold red] {exc}")
-            raise typer.Exit(code=1) from exc
+    _run_scrape_and_export(
+        initial_status="Fetching novel metadata...",
+        coro_factory=lambda cb: engine.scrape(
+            url,
+            site=site,
+            chapters_spec=chapters,
+            force=force,
+            concurrency=concurrency,
+            delay=delay,
+            progress_callback=cb,
+        ),
+        formats=formats,
+        output=output,
+        config=config,
+        chapters=chapters,
+        no_export=no_export,
+    )
 
 
 @app.command()
@@ -233,45 +271,24 @@ def update(
     config_file: Path | None = typer.Option(None, "--config", help="Path to custom config.toml."),
 ) -> None:
     """Update a cached novel with newly published or missing chapters."""
-    config, _, _, engine = _build_services(config_file)
+    config, _, _, engine = _build_scrape_services(config_file)
     formats = _parse_formats(format, config)
-
-    try:
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            MofNCompleteColumn(),
-            console=console,
-        ) as progress:
-            task_id = progress.add_task("Checking for new chapters...", total=None)
-
-            def on_progress(done: int, total: int, label: str) -> None:
-                progress.update(task_id, total=total, completed=done, description=label[:45])
-
-            record, stats = asyncio.run(
-                engine.update(
-                    novel,
-                    url_override=url,
-                    site=site,
-                    chapters_spec=chapters,
-                    force=force,
-                    progress_callback=on_progress,
-                )
-            )
-    except (LookupError, PluginNotFoundError, ValueError, RuntimeError) as exc:
-        err_console.print(f"[bold red]Error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
-
-    _report_scrape_summary(record, stats)
-
-    if not no_export:
-        target_output = output or config.default_output_dir or Path(".")
-        try:
-            _run_export(record, formats, target_output, config, chapters)
-        except (ExporterUnavailableError, ValueError, RuntimeError) as exc:
-            err_console.print(f"[bold red]Export error:[/bold red] {exc}")
-            raise typer.Exit(code=1) from exc
+    _run_scrape_and_export(
+        initial_status="Checking for new chapters...",
+        coro_factory=lambda cb: engine.update(
+            novel,
+            url_override=url,
+            site=site,
+            chapters_spec=chapters,
+            force=force,
+            progress_callback=cb,
+        ),
+        formats=formats,
+        output=output,
+        config=config,
+        chapters=chapters,
+        no_export=no_export,
+    )
 
 
 @app.command(name="export")
@@ -298,7 +315,8 @@ def export_cmd(
     config_file: Path | None = typer.Option(None, "--config", help="Path to custom config.toml."),
 ) -> None:
     """Re-export a cached novel offline without re-scraping."""
-    config, _, store, _ = _build_services(config_file)
+    config = load_config(config_file)
+    store = NovelStore(config.cache_db)
     formats = _parse_formats(format, config)
 
     target_output = output or config.default_output_dir or Path(".")

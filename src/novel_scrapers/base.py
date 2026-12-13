@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from urllib.parse import urlparse
 
 from novel_scrapers.fetcher import Fetcher
@@ -41,7 +42,7 @@ class BaseScraper(ABC):
     concurrency: int = 4
     rate_limit_delay: float = 0.25
     requires_browser: bool = False
-    extra_headers: dict[str, str] = {}
+    extra_headers: Mapping[str, str] = MappingProxyType({})
 
     @abstractmethod
     def parse_novel(self, doc: HtmlDocument, url: str) -> NovelInfo:

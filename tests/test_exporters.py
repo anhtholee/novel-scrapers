@@ -10,7 +10,12 @@ from unittest.mock import patch
 import pytest
 
 from novel_scrapers.config import load_config
-from novel_scrapers.exporters import ExporterUnavailableError, build_output_path, export_novel
+from novel_scrapers.exporters import (
+    ExporterUnavailableError,
+    build_output_path,
+    export_novel,
+    sanitize_filename,
+)
 from novel_scrapers.models import ChapterRecord, NovelRecord
 
 
@@ -66,6 +71,9 @@ def test_build_output_path_sanitizes_windows_chars(tmp_path: Path) -> None:
     novel = _sample_novel()
     out = build_output_path(novel, tmp_path, "epub")
     assert out.name == "穿進賽博游戲後_測試_書名 - 桉柏.epub"
+    assert sanitize_filename("CON") == "_CON"
+    assert sanitize_filename("nul.txt") == "_nul.txt"
+    assert len(sanitize_filename("a" * 200)) == 120
 
 
 def test_epub_export_structure_and_valid_xml(tmp_path: Path) -> None:
@@ -219,4 +227,7 @@ def test_calibre_prc_and_pdf_invocation(tmp_path: Path) -> None:
     assert "--max-toc-links" in recorded_cmds[0]
     assert recorded_cmds[0][2].endswith(".mobi")
     assert "--pdf-serif-family" in recorded_cmds[1]
+    assert "--max-toc-links" in recorded_cmds[1]
+    assert Path(recorded_cmds[1][1]).is_absolute()
+    assert Path(recorded_cmds[1][2]).is_absolute()
     assert "--max-toc-links" in recorded_cmds[1]

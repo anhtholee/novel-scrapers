@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
 from novel_scrapers.models import ChapterRecord, NovelInfo, NovelRecord
 
+logger = logging.getLogger(__name__)
+
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def parse_chapter_range(spec: str, total: int) -> set[int]:
@@ -64,12 +72,22 @@ class NovelStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
 
+    @contextmanager
+    def _connect_ctx(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        lock_cm = self._write_lock if write else nullcontext()
+        with lock_cm, closing(self._connect()) as conn:
+            if write:
+                with conn:
+                    yield conn
+            else:
+                yield conn
+
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._connect_ctx(write=True) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS novels (
@@ -123,7 +141,7 @@ class NovelStore:
         novel_key = self.make_novel_key(novel.site_id, novel.site_novel_id)
         now = _utc_now_iso()
 
-        with self._connect() as conn:
+        with self._connect_ctx(write=True) as conn:
             existing_novel = conn.execute(
                 "SELECT * FROM novels WHERE novel_key = ?",
                 (novel_key,),
@@ -204,40 +222,48 @@ class NovelStore:
                     ),
                 )
 
-            conn.execute("DELETE FROM chapters WHERE novel_key = ?", (novel_key,))
-            rows_to_insert = []
-            for ch in novel.chapters:
-                cached = cached_by_id.get(ch.chapter_id)
-                content_html = cached[0] if cached else None
-                content_text = cached[1] if cached else None
-                fetched_at = cached[2] if cached else None
-                title = ch.title or (cached[3] if cached else "")
-                rows_to_insert.append(
-                    (
-                        novel_key,
-                        ch.index,
-                        ch.chapter_id,
-                        title,
-                        ch.url,
-                        ch.volume,
-                        content_html,
-                        content_text,
-                        fetched_at,
+            if not novel.chapters and existing_chapters:
+                logger.warning(
+                    "Refreshed TOC for %s returned 0 chapters; preserving %d existing chapters.",
+                    novel_key,
+                    len(existing_chapters),
+                )
+            else:
+                conn.execute("DELETE FROM chapters WHERE novel_key = ?", (novel_key,))
+                rows_to_insert = []
+                for ch in novel.chapters:
+                    cached = cached_by_id.get(ch.chapter_id)
+                    content_html = cached[0] if cached else None
+                    content_text = cached[1] if cached else None
+                    fetched_at = cached[2] if cached else None
+                    title = ch.title or (cached[3] if cached else "")
+                    rows_to_insert.append(
+                        (
+                            novel_key,
+                            ch.index,
+                            ch.chapter_id,
+                            title,
+                            ch.url,
+                            ch.volume,
+                            content_html,
+                            content_text,
+                            fetched_at,
+                        )
                     )
+
+                conn.executemany(
+                    """
+                    INSERT INTO chapters (
+                        novel_key, idx, chapter_id, title, url, volume,
+                        content_html, content_text, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_to_insert,
                 )
 
-            conn.executemany(
-                """
-                INSERT INTO chapters (
-                    novel_key, idx, chapter_id, title, url, volume,
-                    content_html, content_text, fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows_to_insert,
-            )
-
         record = self.get_novel(novel_key)
-        assert record is not None
+        if record is None:
+            raise RuntimeError(f"Failed to load persisted novel '{novel_key}'.")
         return record
 
     def save_chapter_content(
@@ -250,7 +276,7 @@ class NovelStore:
     ) -> None:
         """Persist cleaned content for a single chapter immediately."""
         now = _utc_now_iso()
-        with self._write_lock, closing(self._connect()) as conn, conn:
+        with self._connect_ctx(write=True) as conn:
             conn.execute(
                 """
                 UPDATE chapters
@@ -267,7 +293,7 @@ class NovelStore:
     def get_novel(self, identifier: str) -> NovelRecord | None:
         """Find a cached novel by novel_key, source_url, or title."""
         ident = identifier.strip()
-        with self._connect() as conn:
+        with self._connect_ctx() as conn:
             row = conn.execute(
                 "SELECT * FROM novels WHERE novel_key = ? OR source_url = ?",
                 (ident, ident),
@@ -278,9 +304,11 @@ class NovelStore:
                     (ident,),
                 ).fetchall()
                 if not matches:
+                    escaped = _escape_like(ident)
                     matches = conn.execute(
-                        "SELECT * FROM novels WHERE title LIKE ? ORDER BY updated_at DESC",
-                        (f"%{ident}%",),
+                        "SELECT * FROM novels WHERE title LIKE ? ESCAPE '\\' "
+                        "ORDER BY updated_at DESC",
+                        (f"%{escaped}%",),
                     ).fetchall()
                 if len(matches) > 1:
                     keys = ", ".join(f"{m['novel_key']} ({m['title']})" for m in matches)
@@ -332,7 +360,7 @@ class NovelStore:
 
     def list_novels(self) -> list[dict[str, object]]:
         """Return summary rows for all novels in the local library."""
-        with self._connect() as conn:
+        with self._connect_ctx() as conn:
             rows = conn.execute(
                 """
                 SELECT

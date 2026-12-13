@@ -6,6 +6,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import inspect
+import logging
 import pkgutil
 import sys
 from dataclasses import dataclass
@@ -13,6 +14,8 @@ from pathlib import Path
 
 from novel_scrapers.base import BaseScraper
 from novel_scrapers.config import AppConfig
+
+logger = logging.getLogger(__name__)
 
 
 class PluginNotFoundError(LookupError):
@@ -117,7 +120,12 @@ class PluginRegistry:
                 continue
             module = importlib.util.module_from_spec(spec)
             sys.modules[mod_name] = module
-            spec.loader.exec_module(module)
+            try:
+                spec.loader.exec_module(module)
+            except Exception as exc:
+                sys.modules.pop(mod_name, None)
+                logger.warning("Failed to load user plugin %s: %s", py_file, exc)
+                continue
             self._register_module_classes(module, f"user:{py_file.name}")
 
     def list_plugins(self) -> list[PluginMeta]:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Sequence
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from lxml import html as lxml_html
 from lxml.html import HtmlElement
@@ -59,13 +59,16 @@ class HtmlDocument:
         return val.strip() if isinstance(val, str) else None
 
     def resolve_url(self, href: str | None) -> str | None:
-        """Resolve a relative or protocol-relative URL against base_url."""
+        """Resolve a relative or protocol-relative URL against base_url (http/https only)."""
         if not href:
             return None
         stripped = href.strip()
         if not stripped or stripped.startswith(("javascript:", "data:", "#")):
             return None
-        return urljoin(self.base_url, stripped) if self.base_url else stripped
+        resolved = urljoin(self.base_url, stripped) if self.base_url else stripped
+        if urlparse(resolved).scheme.lower() not in {"http", "https"}:
+            return None
+        return resolved
 
     @staticmethod
     def remove_elements(root: HtmlElement, selectors: Sequence[str]) -> None:

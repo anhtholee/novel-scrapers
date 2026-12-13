@@ -178,6 +178,8 @@ Web novel sites frequently move to new domains. `novel-scrapers` supports 3-laye
 | `novel-scraper library` | List all cached novels with `fetched/total` chapter counts. |
 | `novel-scraper config` | Display active config path, cache DB, plugins directory, default output directory, and Calibre detection. Pass `--init` to create `config.toml` and the `plugins` directory. |
 
+Global option: pass `--verbose` / `-v` before any command (e.g. `novel-scraper -v scrape <url>`) to see detailed HTTP, cover download, and plugin-loading diagnostics.
+
 ---
 
 ## Configuration & Environment Variables
@@ -198,8 +200,9 @@ default_formats = ["epub"]
 # default_concurrency = 4
 # default_delay = 0.25
 
-# Optional CJK font family hint when generating PDFs with Calibre.
+# Optional CJK font family name (for Calibre) or .ttf/.otf/.ttc font file path (for native PDF).
 # pdf_font_family = "Noto Serif CJK TC"
+# pdf_font_path = "C:/Windows/Fonts/msjh.ttc"
 
 # Per-site mirror/domain overrides when a site changes URL.
 [domains]
@@ -213,10 +216,13 @@ default_formats = ["epub"]
 - `NOVEL_SCRAPERS_PLUGINS_DIR` — custom directory for external `.py` plugins
 - `NOVEL_SCRAPERS_OUTPUT_DIR` — default export directory when `-o` is omitted
 - `NOVEL_SCRAPERS_CALIBRE_PATH` — path to `ebook-convert`
+- `NOVEL_SCRAPERS_PDF_FONT_PATH` — path to a `.ttf`/`.otf`/`.ttc` font file for native PDF export
 
 ---
 
 ## Writing a New Site Plugin
+
+> **Security Note:** External `.py` plugins in your plugins directory execute Python code with your local user privileges during scraping commands (`scrape`, `update`, `plugins`). Only install plugins you wrote or trust. Offline commands (`export`, `library`) do not load external plugins.
 
 Plugins are discovered automatically from three places:
 1. **Built-in plugins:** `src/novel_scrapers/plugins/*.py`
@@ -274,3 +280,10 @@ class MySiteScraper(BaseScraper):
 - **Custom site watermarks:** Override `site_cleanup_patterns(self) -> list[str]` to strip regex-matched noise lines.
 - **JS-rendered / anti-bot sites:** Set `requires_browser = True` on your subclass to use Playwright (`BrowserFetcher`).
 - **JSON APIs or multi-page TOCs:** Override `async def fetch_novel(self, url: str, fetcher: Fetcher) -> NovelInfo` or `async def fetch_chapter(self, chapter: ChapterRef, fetcher: Fetcher) -> ChapterContent`.
+
+---
+
+## Disclaimer
+
+This tool is intended for personal archiving and offline e-reader reading of publicly accessible web novels. Please respect site rate limits, target site terms of service, and author copyrights.
+

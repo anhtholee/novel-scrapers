@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 from novel_scrapers.cli import app
 from novel_scrapers.config import load_config
 from novel_scrapers.engine import ScraperEngine
-from novel_scrapers.fetcher import Fetcher
+from novel_scrapers.fetcher import Fetcher, FetchError, HttpFetcher
 from novel_scrapers.registry import PluginRegistry
 from novel_scrapers.storage import NovelStore
 
@@ -235,6 +235,44 @@ def test_cli_plugins_config_and_export(tmp_path: Path, monkeypatch: pytest.Monke
     default_out = tmp_path / "default_ebooks"
     cfg_path = tmp_path / "cfg" / "config.toml"
     cfg_path.write_text(f'default_output_dir = "{default_out.as_posix()}"\n', encoding="utf-8")
-    res_default_exp = runner.invoke(app, ["export", "xbanxia:999", "-f", "epub"])
+
+    # Offline export must not instantiate PluginRegistry / load external plugins.
+    with patch("novel_scrapers.cli.PluginRegistry", side_effect=AssertionError("should not run")):
+        res_default_exp = runner.invoke(app, ["export", "xbanxia:999", "-f", "epub"])
     assert res_default_exp.exit_code == 0
     assert (default_out / "離線測試書 - 測試者.epub").is_file()
+
+
+@pytest.mark.asyncio
+async def test_http_fetcher_size_limit_and_non_retry_404() -> None:
+    calls = 0
+
+    class _FakeResp:
+        def __init__(self, status: int, content: bytes) -> None:
+            self.status_code = status
+            self.content = content
+            self.headers = {"content-type": "text/html; charset=utf-8"}
+            self.url = "https://example.com/ch1.html"
+
+    class _FakeClient:
+        async def get(self, url: str, **kwargs: object) -> _FakeResp:
+            nonlocal calls
+            calls += 1
+            if "404" in url:
+                return _FakeResp(404, b"not found")
+            return _FakeResp(200, b"x" * 2048)
+
+        async def close(self) -> None:
+            return None
+
+    fetcher = HttpFetcher(max_retries=3, rate_limit_delay=0.0, max_bytes=1024)
+    fetcher._client = _FakeClient()
+    fetcher._backend = "curl_cffi"
+
+    with pytest.raises(FetchError) as exc_404:
+        await fetcher.get_text("https://example.com/404")
+    assert exc_404.value.status_code == 404
+    assert calls == 1  # 404 must not be retried
+
+    with pytest.raises(FetchError, match="exceeds limit"):
+        await fetcher.get_text("https://example.com/big")

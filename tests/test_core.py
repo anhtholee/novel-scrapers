@@ -10,7 +10,9 @@ import pytest
 from novel_scrapers.base import BaseScraper
 from novel_scrapers.cleaner import ContentCleaner
 from novel_scrapers.config import AppConfig, load_config
+from novel_scrapers.fetcher import FetchError, validate_url
 from novel_scrapers.models import ChapterRef, NovelInfo
+from novel_scrapers.parser import HtmlDocument
 from novel_scrapers.registry import PluginNotFoundError, PluginRegistry
 from novel_scrapers.storage import NovelStore, parse_chapter_range
 
@@ -159,3 +161,67 @@ def test_sqlite_store_preserves_cached_chapters_across_toc_updates(tmp_path: Pat
     # Lookup by title and key both work.
     assert store.get_novel("Test Novel") is not None
     assert store.get_novel("xbanxia:255694") is not None
+
+    # Empty refreshed TOC must not wipe existing cached chapters.
+    empty_toc = NovelInfo(
+        site_id="xbanxia",
+        site_novel_id="255694",
+        source_url="https://new.xbanxia.org/books/255694.html",
+        title="Test Novel",
+        author="Author A",
+        chapters=[],
+    )
+    preserved = store.upsert_novel_index(empty_toc)
+    assert len(preserved.chapters) == 3
+    assert preserved.chapters[0].is_fetched is True
+
+    # LIKE wildcards in title lookup are treated literally.
+    assert store.get_novel("%") is None
+
+
+def test_url_validation_blocks_unsafe_schemes_and_private_ips() -> None:
+    doc = HtmlDocument("<html></html>", base_url="https://www.xbanxia.cc/books/1.html")
+    assert doc.resolve_url("/books/1/2.html") == "https://www.xbanxia.cc/books/1/2.html"
+    assert doc.resolve_url("file:///C:/Windows/win.ini") is None
+    assert doc.resolve_url("ftp://example.com/file") is None
+    assert doc.resolve_url("javascript:alert(1)") is None
+
+    validate_url("https://www.xbanxia.cc/books/255694.html")
+    for bad in (
+        "file:///etc/passwd",
+        "http://localhost:8080/admin",
+        "http://127.0.0.1/secret",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/internal",
+    ):
+        with pytest.raises(FetchError):
+            validate_url(bad)
+
+
+def test_config_rejects_booleans_and_loads_pdf_font_path(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        textwrap.dedent(
+            """\
+            default_concurrency = true
+            default_delay = false
+            pdf_font_path = "C:/Fonts/custom.ttf"
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_file)
+    assert cfg.default_concurrency is None
+    assert cfg.default_delay is None
+    assert cfg.pdf_font_path == "C:/Fonts/custom.ttf"
+
+
+def test_registry_survives_broken_user_plugin(tmp_path: Path) -> None:
+    plugins_dir = tmp_path / "plugins"
+    plugins_dir.mkdir()
+    (plugins_dir / "broken.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+
+    cfg = load_config(tmp_path / "missing.toml")
+    cfg.plugins_dir = plugins_dir
+    registry = PluginRegistry(cfg)
+    assert "xbanxia" in {p.site_id for p in registry.list_plugins()}
